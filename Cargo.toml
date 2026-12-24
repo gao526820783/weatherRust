@@ -1,0 +1,35 @@
+[package]
+name = "mywether-pure-rust"
+version = "0.1.0"
+edition = "2021"
+description = "桌面天气日历新闻小组件（纯 Rust / egui，无 WebView / Node）"
+
+[dependencies]
+eframe = "0.38.1"
+egui = "0.38.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["clock", "serde"] }
+lunar_rust = "1.0.1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rss = "2.1"
+atom_syndication = "0.12"
+tray-icon = "0.24"
+image = { version = "0.25", default-features = false, features = ["png"] }
+notify-rust = "4"
+auto-launch = "0.6"
+dirs = "6"
+open = "5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_System_Threading",
+  "Win32_Security",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true
