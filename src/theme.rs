@@ -68,9 +68,15 @@ pub struct ThemeTokens {
     pub accent: egui::Color32,
     pub text: egui::Color32,
     pub text_muted: egui::Color32,
+    /// 整窗极轻提亮层（不是毛玻璃，仅提供一层通透感）。
     pub surface: egui::Color32,
-    pub window_fill: egui::Color32,
+    /// 卡片填充层，与背景拉开层次，替代描边。
+    pub card: egui::Color32,
+    /// 高光描边，只用于窗沿与必要分隔。
     pub stroke: egui::Color32,
+    /// 细分隔线。
+    pub divider: egui::Color32,
+    pub window_fill: egui::Color32,
     pub is_dark: bool,
 }
 
@@ -78,51 +84,55 @@ fn c(hex: &str) -> egui::Color32 {
     egui::Color32::from_hex(hex).unwrap_or(egui::Color32::WHITE)
 }
 
-/// 语义化设计令牌：背景 / 强调 / 文字 / 表面 成套返回，避免夜间主题沿用深色文字。
+/// 语义化设计令牌：通透渐变 + 明确层级，不依赖模糊/重特效。
 pub fn theme_tokens(
     theme: WeatherTheme,
     accent_scheme: &str,
     festival: Option<&str>,
 ) -> ThemeTokens {
     let (bg_top, bg_bottom, default_accent, is_dark) = match theme {
-        WeatherTheme::Cloudy => ("#e8eef7", "#93a8c4", "#5b6b80", false),
-        WeatherTheme::Rain => ("#7e97b5", "#46586f", "#60a5fa", true),
-        WeatherTheme::Snow => ("#f2f8ff", "#a9c6e8", "#0ea5e9", false),
-        WeatherTheme::Thunder => ("#9d8fbd", "#4c4268", "#a78bfa", true),
-        WeatherTheme::Night => ("#1b2740", "#0a0f1c", "#818cf8", true),
+        WeatherTheme::Cloudy => ("#DCEBFC", "#9CC0E8", "#1769D1", false),
+        WeatherTheme::Rain => ("#2E4A6B", "#16283F", "#5CA8FF", true),
+        WeatherTheme::Snow => ("#EFF6FF", "#BBD8F5", "#0B84C7", false),
+        WeatherTheme::Thunder => ("#3C3359", "#1B1730", "#A78BFA", true),
+        WeatherTheme::Night => ("#182740", "#0A1222", "#7C92FF", true),
     };
     let accent = match accent_scheme {
-        "green" => "#22c55e",
-        "orange" => "#f59e0b",
-        "gray" => "#64748b",
-        "blue" => "#3b82f6",
+        "green" => "#129461",
+        "orange" => "#E07A16",
+        "gray" => "#52657C",
+        "blue" => "#1769D1",
         _ => default_accent,
     };
     let accent = match festival {
-        Some("chunjie") => "#dc2626",
-        Some("yuanxiao") => "#ea580c",
-        Some("duanwu") => "#16a34a",
-        Some("zhongqiu") => "#b45309",
-        Some("guoqing") => "#b91c1c",
-        Some("jizhe") => "#3f6ea6",
-        Some("shengdan") => "#047857",
+        Some("chunjie") => "#D0323B",
+        Some("yuanxiao") => "#E05A18",
+        Some("duanwu") => "#129461",
+        Some("zhongqiu") => "#B45309",
+        Some("guoqing") => "#C92A2A",
+        Some("jizhe") => "#3F6EA6",
+        Some("shengdan") => "#C73540",
         _ => accent,
     };
-    let (text, text_muted, surface, stroke, window_fill) = if is_dark {
+    let (text, text_muted, surface, card, stroke, divider, window_fill) = if is_dark {
         (
-            egui::Color32::from_rgb(238, 242, 249),
-            egui::Color32::from_rgb(179, 191, 210),
-            egui::Color32::from_rgba_unmultiplied(15, 23, 42, 150),
-            egui::Color32::from_white_alpha(50),
-            egui::Color32::from_rgb(15, 23, 42),
+            egui::Color32::from_rgb(242, 246, 255),
+            egui::Color32::from_rgb(172, 190, 214),
+            egui::Color32::from_black_alpha(26),
+            egui::Color32::from_white_alpha(24),
+            egui::Color32::from_white_alpha(42),
+            egui::Color32::from_white_alpha(26),
+            egui::Color32::from_rgb(17, 28, 46),
         )
     } else {
         (
-            egui::Color32::from_rgb(31, 41, 55),
-            egui::Color32::from_rgb(100, 116, 139),
-            egui::Color32::from_white_alpha(46),
-            egui::Color32::from_white_alpha(80),
-            egui::Color32::from_rgb(250, 250, 252),
+            egui::Color32::from_rgb(17, 34, 56),
+            egui::Color32::from_rgb(82, 104, 132),
+            egui::Color32::from_white_alpha(38),
+            egui::Color32::from_white_alpha(150),
+            egui::Color32::from_white_alpha(140),
+            egui::Color32::from_rgba_unmultiplied(20, 50, 90, 28),
+            egui::Color32::from_rgb(242, 248, 255),
         )
     };
     ThemeTokens {
@@ -132,8 +142,10 @@ pub fn theme_tokens(
         text,
         text_muted,
         surface,
-        window_fill,
+        card,
         stroke,
+        divider,
+        window_fill,
         is_dark,
     }
 }

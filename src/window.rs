@@ -4,6 +4,7 @@
 mod imp {
     use crate::config::{self, WindowPos};
     use windows_sys::Win32::Foundation::{GetLastError, HANDLE, POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GetCursorPos, GetSystemMetrics, GetWindowRect, SetForegroundWindow,
@@ -88,6 +89,25 @@ mod imp {
         }
     }
 
+    /// Win10 透明窗口的 DWM 合成会在四角留白点，用 SetWindowRgn 裁掉圆角外区域；
+    /// 半径略大于自绘抗锯齿遮罩（14px），不切内部内容，边缘平滑由遮罩提供。
+    pub fn apply_round_corners() {
+        let Some(hwnd) = find_main() else { return };
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe {
+            if GetWindowRect(as_hwnd(hwnd), &mut rect) == 0 {
+                return;
+            }
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            // 内缩 1px 裁掉 Win10 DWM 透明窗口顶部残留的 1px 浅色边线。
+            let rgn = CreateRoundRectRgn(1, 1, w, h, 30, 30);
+            if !rgn.is_null() && SetWindowRgn(as_hwnd(hwnd), rgn, 1) == 0 {
+                DeleteObject(rgn);
+            }
+        }
+    }
+
     /// 单实例：返回 true 表示本进程是第一个实例；返回 false 时应聚焦已有窗口并退出。
     pub fn acquire_single_instance() -> bool {
         let name = wide("Local\\MyWetherPureRustSingleInstance");
@@ -105,10 +125,12 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{acquire_single_instance, cursor_pos, move_to, save_current_position, show_main, window_pos};
+pub use imp::{acquire_single_instance, apply_round_corners, cursor_pos, move_to, save_current_position, show_main, window_pos};
 
 #[cfg(not(windows))]
 pub fn acquire_single_instance() -> bool { true }
+#[cfg(not(windows))]
+pub fn apply_round_corners() {}
 #[cfg(not(windows))]
 pub fn show_main() {}
 #[cfg(not(windows))]

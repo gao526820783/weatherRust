@@ -10,11 +10,14 @@ use crate::theme::{self, ThemeTokens, WeatherTheme};
 use crate::weather::{self, WeatherData};
 use crate::{tray, window};
 use eframe::egui::{
-    self, Align2, Color32, Context, FontData, FontDefinitions, FontFamily, Frame, Margin, RichText,
-    ScrollArea, Sense, TextStyle, Vec2,
+    self, Color32, Context, FontData, FontDefinitions, FontFamily, Frame, ImageData, Margin,
+    RichText, ScrollArea, Sense, TextStyle, TextureHandle, TextureOptions, Vec2,
 };
 use eframe::egui::containers::scroll_area::{DragScroll, ScrollBarVisibility, ScrollSource};
 use std::sync::Arc;
+
+/// 整窗统一内边距：顶栏 / 日期行 / 分隔线 / 三个面板 / 设置页共用同一缩进。
+const PAD: f32 = 10.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -53,6 +56,10 @@ pub struct WidgetApp {
     expanded_news: Option<String>,
     autostart: bool,
     drag_origin: Option<(i32, i32, i32, i32)>,
+    /// 打开设置时的快照，供「取消」回滚本次修改。
+    settings_snapshot: Option<crate::config::AppSettings>,
+    /// 缓存整窗圆角抗锯齿遮罩，只在窗口尺寸变化时生成一次。
+    round_mask: Option<((u32, u32), TextureHandle)>,
 }
 
 impl WidgetApp {
@@ -84,6 +91,8 @@ impl WidgetApp {
             expanded_news: None,
             autostart: auto_launch_enabled(),
             drag_origin: None,
+            settings_snapshot: None,
+            round_mask: None,
         }
     }
 
@@ -102,6 +111,55 @@ impl WidgetApp {
         self.mutate(|s| s.city = city.clone());
         self.province = cities::province_of(&city);
         self.runtime.refresh_weather(city);
+    }
+
+    fn open_settings(&mut self) {
+        if !self.settings_open {
+            self.settings_snapshot = Some(self.runtime.settings_snapshot());
+        }
+        self.settings_open = true;
+    }
+
+    /// cancel=true 时恢复打开设置前的快照，实现「取消」的真实回滚语义。
+    fn close_settings(&mut self, cancel: bool) {
+        if cancel {
+            if let Some(snap) = self.settings_snapshot.take() {
+                let current_city = self.runtime.settings_snapshot().city;
+                *self.runtime.settings.lock().unwrap() = snap.clone();
+                self.runtime.save_settings();
+                self.province = cities::province_of(&snap.city);
+                if current_city != snap.city {
+                    self.runtime.refresh_weather(snap.city);
+                }
+            }
+        } else {
+            self.settings_snapshot = None;
+        }
+        self.settings_open = false;
+        self.time_draft = None;
+        self.new_rss.clear();
+        self.rss_error.clear();
+        self.reminder_error.clear();
+    }
+
+    /// 全窗拖拽：注册一个覆盖整窗的 Sense::drag() 底层。
+    /// egui 的 hits.click 与 hits.drag 分开计算，按钮仍是 click 顶层，
+    /// 所以既能点按钮，又能在日期行、面板空白等任意非滚动区域拖动窗口。
+    fn handle_window_drag(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let drag = ui.interact(rect, ui.make_persistent_id("window_drag"), Sense::drag());
+        if drag.drag_started() {
+            self.drag_origin = window::cursor_pos().zip(window::window_pos())
+                .map(|((cx, cy), (wx, wy))| (cx, cy, wx, wy));
+        }
+        if drag.dragged() {
+            if let (Some((cx0, cy0, wx0, wy0)), Some((cx, cy))) = (self.drag_origin, window::cursor_pos()) {
+                window::move_to(wx0 + cx - cx0, wy0 + cy - cy0);
+            }
+        }
+        if drag.drag_stopped() {
+            self.drag_origin = None;
+            window::save_current_position();
+        }
     }
 
     /// 跨年翻月：delta=-1 上个月，+1 下个月。
@@ -129,7 +187,7 @@ impl WidgetApp {
             self.runtime.refresh_news();
         }
         if cmd.open_settings {
-            self.settings_open = true;
+            self.open_settings();
         }
         if cmd.quit {
             window::save_current_position();
@@ -183,9 +241,15 @@ impl eframe::App for WidgetApp {
         self.process_tray(ctx);
         if self.first_frame {
             self.first_frame = false;
+            window::apply_round_corners();
             self.runtime.show_window();
             window::show_main();
         }
+    }
+
+    /// 透明窗口：清屏色必须全透明，圆角由自绘抗锯齿遮罩提供。
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -197,53 +261,97 @@ impl eframe::App for WidgetApp {
         }
         let bg = blend(tokens.bg_top, tokens.bg_bottom, 0.35);
 
-        let frame = Frame::new()
-            .fill(bg)
-            .inner_margin(Margin::same(0))
-            .stroke(egui::Stroke::new(1.0_f32, tokens.stroke));
-        frame.show(ui, |ui| {
-            // 顶部拖拽条：整窗空白处可拖动，不遮挡按钮。
-            let drag = ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.0), 10.0), Sense::drag()).1;
-            if drag.drag_started() {
-                self.drag_origin = window::cursor_pos().zip(window::window_pos())
-                    .map(|((cx, cy), (wx, wy))| (cx, cy, wx, wy));
+        // 整窗背景：4×4 超采样圆角遮罩（RGB 白 × tint=bg），
+        // 既填满整个客户区（消除默认 clear_color 的黑色/白边），又提供无毛刺圆角。
+        let rect = ui.max_rect();
+        let size = (rect.width().round() as u32, rect.height().round() as u32);
+        let mask = match &self.round_mask {
+            Some((s, handle)) if *s == size => handle.clone(),
+            _ => {
+                let handle = ctx.load_texture(
+                    format!("round_mask_{}x{}", size.0, size.1),
+                    ImageData::Color(build_round_mask(size, 14.0).into()),
+                    TextureOptions::LINEAR,
+                );
+                self.round_mask = Some((size, handle.clone()));
+                handle
             }
-            if drag.dragged() {
-                if let (Some((cx0, cy0, wx0, wy0)), Some((cx, cy))) = (self.drag_origin, window::cursor_pos()) {
-                    window::move_to(wx0 + cx - cx0, wy0 + cy - cy0);
-                }
-            }
-            if drag.drag_stopped() {
-                self.drag_origin = None;
-                window::save_current_position();
-            }
+        };
+        ui.painter().image(
+            mask.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            bg,
+        );
 
-            let glass = Frame::new()
-                .fill(tokens.surface)
-                .inner_margin(Margin::same(6))
-                .corner_radius(14.0)
-                .stroke(egui::Stroke::new(1.0_f32, tokens.stroke));
-
-            glass.show(ui, |ui| {
-                ui.vertical(|ui| {
-                    self.header(ui, &tokens);
-                    ui.separator();
-                    ui.vertical(|ui| match self.tab {
-                        Tab::Weather => self.weather_panel(ui, &cache, &tokens),
-                        Tab::Calendar => self.calendar_panel(ui, &tokens),
-                        Tab::News => self.news_panel(ui, &cache, &tokens),
+        // 先注册整窗拖拽底层，所有控件在其之后创建，点击/滚动优先级更高。
+        self.handle_window_drag(ui, rect);
+        if self.settings_open {
+            self.settings_fullscreen(ui, &tokens);
+        } else {
+            // 玻璃卡片铺满整窗，避免 Frame 按内容高度绘制导致底部露出不同色的底层；
+            // 内容统一内缩 PAD，预报条自适应填满剩余高度。
+            ui.painter().rect_filled(rect, 14.0, tokens.surface);
+            ui.painter().rect_stroke(
+                rect,
+                14.0,
+                egui::Stroke::new(1.0_f32, soft(tokens.stroke, 90)),
+                egui::epaint::StrokeKind::Inside,
+            );
+            let inner = rect.shrink(PAD);
+            // Frame 的 inner_margin 真正把内容从窗口四边内缩 PAD：
+            // 之前用 allocate_ui_with_layout 只取 size、忽略 min，内容实际从 (0,0) 起画。
+            Frame::new()
+                .inner_margin(Margin::symmetric(PAD as i8, PAD as i8))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        // 日期/星期 + 节日祝福在最顶，Tab 切换在其下方（用户指定顺序）
+                        ui.add_space(2.0);
+                        self.date_bar(ui, &tokens);
+                        ui.add_space(5.0);
+                        self.header(ui, &tokens);
+                        hairline(ui, &tokens);
+                        ui.vertical(|ui| match self.tab {
+                            Tab::Weather => self.weather_panel(ui, &cache, &tokens, inner.bottom()),
+                            Tab::Calendar => self.calendar_panel(ui, &tokens),
+                            Tab::News => self.news_panel(ui, &cache, &tokens),
+                        });
                     });
                 });
-            });
-
-            if self.settings_open {
-                // 遮罩隔离背景内容，保证设置弹层文字对比度（skill: scrim legibility）。
-                // 320×335 的窗口里背景只有日历/天气，遮罩需足够强才能压住底层文字。
-                ui.painter().rect_filled(ui.max_rect(), 0.0_f32, Color32::from_black_alpha(150));
-                self.settings_window(&ctx, &tokens);
-            }
-        });
+        }
     }
+}
+
+/// 生成带平滑 Alpha 边缘的圆角矩形遮罩（白色 RGB + 覆盖率 Alpha），
+/// 由 painter.image 的 tint 着成任意底色；只在尺寸变化时生成一次。
+fn build_round_mask(size: (u32, u32), radius: f32) -> eframe::egui::ColorImage {
+    let (w, h) = size;
+    let mut pixels = vec![Color32::TRANSPARENT; (w as usize) * (h as usize)];
+    let sub = 4;
+    let inv = 1.0 / (sub as f32 * sub as f32);
+    let r2 = radius * radius;
+    for y in 0..h {
+        for x in 0..w {
+            let mut hit = 0u32;
+            for sy in 0..sub {
+                for sx in 0..sub {
+                    let px = x as f32 + (sx as f32 + 0.5) / sub as f32;
+                    let py = y as f32 + (sy as f32 + 0.5) / sub as f32;
+                    let cx = px.clamp(radius, w as f32 - radius);
+                    let cy = py.clamp(radius, h as f32 - radius);
+                    let dx = px - cx;
+                    let dy = py - cy;
+                    if dx * dx + dy * dy <= r2 {
+                        hit += 1;
+                    }
+                }
+            }
+            let alpha = (hit as f32 * inv * 255.0).round() as u8;
+            pixels[(y as usize) * (w as usize) + (x as usize)] =
+                Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
+        }
+    }
+    eframe::egui::ColorImage::new([w as usize, h as usize], pixels)
 }
 
 fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -263,25 +371,67 @@ fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
 fn apply_tokens(style: &mut egui::Style, tokens: &ThemeTokens) {
     let apply = |w: &mut egui::style::WidgetVisuals| {
         w.fg_stroke.color = tokens.text;
-        w.bg_stroke.color = tokens.stroke;
-        w.bg_fill = tokens.surface;
-        w.weak_bg_fill = if tokens.is_dark {
-            Color32::from_white_alpha(18)
-        } else {
-            Color32::from_white_alpha(40)
-        };
+        // 默认控件无描边：靠底色与留白分层，摆脱旧表单的 1px 线框感。
+        w.bg_stroke.width = 0.0;
+        w.bg_stroke.color = Color32::TRANSPARENT;
+        w.bg_fill = Color32::TRANSPARENT;
+        // ComboBox / TextEdit / CollapsingHeader 用弱填充，保持可辨识的输入面。
+        w.weak_bg_fill = tokens.card;
+        w.corner_radius = 8.0.into();
     };
     apply(&mut style.visuals.widgets.noninteractive);
     apply(&mut style.visuals.widgets.inactive);
     apply(&mut style.visuals.widgets.hovered);
     apply(&mut style.visuals.widgets.active);
     apply(&mut style.visuals.widgets.open);
+    // 悬停给明确但克制的反馈，不使用边框。
+    style.visuals.widgets.hovered.bg_fill = soft(tokens.text, if tokens.is_dark { 26 } else { 16 });
+    style.visuals.widgets.active.bg_fill = soft(tokens.accent, if tokens.is_dark { 60 } else { 36 });
     style.visuals.window_fill = tokens.window_fill;
-    style.visuals.window_stroke.color = tokens.stroke;
+    style.visuals.window_stroke.width = 0.0;
+    style.visuals.window_stroke.color = Color32::TRANSPARENT;
     style.visuals.extreme_bg_color = tokens.surface;
     // 所有可点击控件悬停时显示手形光标（Button 及基于 Button 的 selectable_label）。
     // ComboBox / Checkbox / CollapsingHeader 不走 Button，已在各自调用处显式设置。
     style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
+    // 窗口内文本均为只读展示：关闭 egui 默认的「可选中标签」，
+    // 否则鼠标悬停任意文字都会变成 I-beam 竖线。仅搜索输入框保留文本光标。
+    style.interaction.selectable_labels = false;
+}
+
+/// 与内容区左右对齐的细分隔线（不顶到窗口边缘，保持统一 PAD）。
+fn hairline(ui: &mut egui::Ui, tokens: &ThemeTokens) {
+    ui.add_space(3.0);
+    let y = ui.cursor().min.y;
+    let x0 = ui.min_rect().left();
+    let x1 = x0 + ui.available_width();
+    ui.painter().line_segment(
+        [egui::pos2(x0, y), egui::pos2(x1, y)],
+        egui::Stroke::new(1.0, tokens.divider),
+    );
+    ui.add_space(3.0);
+}
+
+/// 日历翻月矢量箭头：避免微软雅黑把 ◀ ▶ 渲染成蓝色 emoji 方块。
+fn arrow_button(ui: &mut egui::Ui, left: bool, tokens: &ThemeTokens) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
+    let c = rect.center();
+    let color = if resp.hovered() || resp.clicked() {
+        tokens.accent
+    } else {
+        tokens.text_muted
+    };
+    let dir = if left { -1.0 } else { 1.0 };
+    ui.painter().add(egui::epaint::Shape::convex_polygon(
+        vec![
+            egui::pos2(c.x - dir * 3.0, c.y - 5.0),
+            egui::pos2(c.x - dir * 3.0, c.y + 5.0),
+            egui::pos2(c.x + dir * 4.0, c.y),
+        ],
+        color,
+        egui::Stroke::NONE,
+    ));
+    resp.hand().clicked()
 }
 
 /// 给非 Button 的可点击控件补上手形光标，保持全应用一致。
@@ -429,36 +579,104 @@ fn auto_launch_enabled() -> bool {
 impl WidgetApp {
     fn header(&mut self, ui: &mut egui::Ui, tokens: &ThemeTokens) {
         let accent = tokens.accent;
-        let festival = self.active_festival();
+        // 5 个标签等宽分槽（天气 / 日历 / 新闻 / 设置 / ×），间距严格一致。
+        // 选中态用「强调色文字 + 底部短横条」替代填充框，去掉按钮边框感。
+        let slot = ui.available_width() / 5.0;
+        let cell_layout = egui::Layout::centered_and_justified(egui::Direction::LeftToRight);
         ui.horizontal(|ui| {
-            let tabs = [("天气", Tab::Weather), ("日历", Tab::Calendar), ("新闻", Tab::News)];
-            for (label, tab) in tabs {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (label, tab) in [("天气", Tab::Weather), ("日历", Tab::Calendar), ("新闻", Tab::News)] {
                 let active = self.tab == tab;
-                let text = RichText::new(label).color(if active { accent } else { tokens.text_muted });
-                let fill = if active { soft(accent, if tokens.is_dark { 46 } else { 30 }) } else { Color32::TRANSPARENT };
-                if ui.add(egui::Button::new(text).fill(fill).min_size(Vec2::new(56.0, 24.0))).clicked() {
-                    self.tab = tab;
+                let mut text = RichText::new(label)
+                    .size(if active { 12.5 } else { 12.0 })
+                    .color(if active { accent } else { tokens.text_muted });
+                if active {
+                    text = text.strong();
                 }
+                ui.allocate_ui_with_layout(Vec2::new(slot, 27.0), cell_layout, |ui| {
+                    ui.vertical(|ui| {
+                        ui.add_space(1.0);
+                        if ui.add_sized(
+                            [slot - 4.0, 20.0],
+                            egui::Button::new(text).frame(false),
+                        ).clicked() {
+                            self.tab = tab;
+                        }
+                        ui.add_space(1.0);
+                        ui.horizontal_centered(|ui| {
+                            let (bar, _) = ui.allocate_exact_size(Vec2::new(22.0, 2.0), Sense::hover());
+                            if active {
+                                ui.painter().rect_filled(bar, 1.0, accent);
+                            }
+                        });
+                    });
+                });
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("×").clicked() {
+            ui.allocate_ui_with_layout(Vec2::new(slot, 27.0), cell_layout, |ui| {
+                ui.add_space(1.0);
+                if ui.add_sized(
+                    [slot - 4.0, 20.0],
+                    egui::Button::new(RichText::new("设置").size(12.0).color(tokens.text_muted)).frame(false),
+                ).clicked() {
+                    self.open_settings();
+                }
+            });
+            ui.allocate_ui_with_layout(Vec2::new(slot, 27.0), cell_layout, |ui| {
+                ui.add_space(1.0);
+                if ui.add_sized(
+                    [slot - 4.0, 20.0],
+                    egui::Button::new(RichText::new("×").size(14.0).color(tokens.text_muted)).frame(false),
+                ).clicked() {
                     window::save_current_position();
                     self.runtime.hide_window();
-                }
-                if ui.button("设置").clicked() {
-                    self.settings_open = true;
-                }
-                // 节日徽标放进右侧布局，避免固定留白 + 徽标把按钮挤出窗口。
-                if let Some(f) = festival {
-                    ui.label(RichText::new(f.badge).size(10.0).color(accent));
                 }
             });
         });
     }
 
-    fn weather_panel(&mut self, ui: &mut egui::Ui, cache: &WeatherDataCache, tokens: &ThemeTokens) {
+    /// 顶部第一行：当前日期 + 星期 + 节日祝福 / 农历节气，位于 Tab 切换之上。
+    /// 无整条描边胶囊：纯文字排布，仅节日时右侧加一枚轻量强调色徽标。
+    fn date_bar(&mut self, ui: &mut egui::Ui, tokens: &ThemeTokens) {
+        let now = chrono::Local::now();
+        let week = ["日", "一", "二", "三", "四", "五", "六"]
+            [now.weekday().num_days_from_sunday() as usize];
+        let date_text = format!("{}月{}日 星期{}", now.month(), now.day(), week);
+        let festival = self.active_festival();
+        let (lunar, term) = calendar::today_lunar();
+        let extra = if let Some(f) = festival {
+            if term.is_empty() {
+                f.badge.to_string()
+            } else {
+                format!("{} · {}", f.badge, term)
+            }
+        } else if term.is_empty() {
+            format!("农历{}", lunar)
+        } else {
+            format!("农历{} · {}", lunar, term)
+        };
+        let accent = tokens.accent;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(date_text).size(13.0).strong().color(tokens.text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if festival.is_some() {
+                    let pill = Frame::new()
+                        .fill(soft(accent, if tokens.is_dark { 64 } else { 32 }))
+                        .inner_margin(Margin::symmetric(8, 2))
+                        .corner_radius(9.0);
+                    pill.show(ui, |ui| {
+                        ui.label(RichText::new(extra).size(10.5).strong().color(accent));
+                    });
+                } else {
+                    ui.label(RichText::new(extra).size(10.5).color(tokens.text_muted));
+                }
+            });
+        });
+    }
+
+    fn weather_panel(&mut self, ui: &mut egui::Ui, cache: &WeatherDataCache, tokens: &ThemeTokens, panel_bottom: f32) {
         let accent = tokens.accent;
         self.city_row(ui, tokens);
+        ui.add_space(3.0);
 
         let Some(w) = cache.weather.as_ref() else {
             ui.centered_and_justified(|ui| {
@@ -477,12 +695,15 @@ impl WidgetApp {
             return;
         };
 
+        // Hero：温度作为唯一视觉锚点，其余信息退到次级层级。
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
             let (desc, _icon) = theme::describe(w.current.weather_code, !w.current.is_day || theme::is_night_now());
-            ui.label(RichText::new(format!("{:.0}°", w.current.temperature)).size(34.0).color(accent));
-            weather_icon(ui, w.current.weather_code, 26.0, tokens);
+            ui.label(RichText::new(format!("{:.0}°", w.current.temperature)).size(42.0).color(accent));
+            weather_icon(ui, w.current.weather_code, 30.0, tokens);
             ui.vertical(|ui| {
-                ui.label(RichText::new(desc).size(14.0));
+                ui.add_space(5.0);
+                ui.label(RichText::new(desc).size(15.0).strong().color(tokens.text));
                 ui.label(RichText::new(format!("{} · 更新 {}", w.city, w.updated_at)).size(10.0).color(tokens.text_muted));
             });
         });
@@ -490,48 +711,65 @@ impl WidgetApp {
             ui.label(RichText::new(format!("（缓存）{}", cache.weather_error)).size(10.0).color(danger(tokens)));
         }
 
-        ui.add_space(4.0);
-        egui::Grid::new("metrics").num_columns(4).spacing([4.0, 2.0]).show(ui, |ui| {
+        ui.add_space(6.0);
+        // 指标行：无框 4 等分，细竖线仅作视觉分隔，数字优先于标签。
+        let col_w = (ui.available_width() - 3.0) / 4.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
             let cells = [
                 ("湿度", format!("{:.0}%", w.current.humidity)),
                 ("风向", weather::wind_dir_text(w.current.wind_direction)),
                 ("风力", format!("{}级", weather::wind_level(w.current.wind_speed))),
                 ("体感", format!("{}°", weather::feels_like(w.current.temperature, w.current.humidity, w.current.wind_speed))),
             ];
-            for (label, value) in cells {
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new(label).size(10.0).color(tokens.text_muted));
-                    ui.label(RichText::new(value).size(12.0));
-                });
+            for (i, (label, value)) in cells.into_iter().enumerate() {
+                if i > 0 {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 24.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [r.min, r.max],
+                        egui::Stroke::new(1.0, tokens.divider),
+                    );
+                }
+                ui.allocate_ui_with_layout(
+                    Vec2::new(col_w, 32.0),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(value).size(13.0).strong().color(tokens.text));
+                        ui.add_space(1.0);
+                        ui.label(RichText::new(label).size(9.5).color(tokens.text_muted));
+                    },
+                );
             }
-            ui.end_row();
         });
 
         ui.add_space(6.0);
-        // 分段控件：选中项用强调色填充，与顶部标签页一致，避免选中态含糊（skill: state parity）。
+        // 分段控件：选中使用胶囊浅底 + 强调色文字，与顶部指示条呼应但不抢主视觉。
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             for (label, view) in [("逐时", ViewMode::Hourly), ("未来7天", ViewMode::Daily)] {
                 let active = self.view == view;
-                let fill = if active {
-                    soft(accent, if tokens.is_dark { 46 } else { 30 })
-                } else {
-                    Color32::TRANSPARENT
-                };
-                let text = RichText::new(label)
-                    .size(11.0)
+                let mut text = RichText::new(label)
+                    .size(11.5)
                     .color(if active { accent } else { tokens.text_muted });
-                if ui
-                    .add(egui::Button::new(text).fill(fill).min_size(Vec2::new(58.0, 22.0)))
-                    .clicked()
-                {
+                if active {
+                    text = text.strong();
+                }
+                let btn = egui::Button::new(text).min_size(Vec2::new(56.0, 22.0));
+                let btn = if active {
+                    btn.fill(soft(accent, if tokens.is_dark { 58 } else { 30 }))
+                } else {
+                    btn
+                };
+                if ui.add(btn).clicked() {
                     self.view = view;
                 }
             }
-            // 拖动提示：与旧版一致，提示用户按住预报条可直接拖动查看（skill: affordance）。
+            // 拖动提示：与旧版一致，提示用户按住预报条可直接拖动查看。
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new("按住拖动").size(9.0).color(tokens.text_muted));
+                ui.label(RichText::new("按住拖动").size(9.5).color(tokens.text_muted));
             });
         });
+        ui.add_space(2.0);
 
         let cards: Vec<(String, i64, String, String)> = match self.view {
             ViewMode::Hourly => w
@@ -558,6 +796,8 @@ impl WidgetApp {
         // 预报条：统一卡片尺寸与间距，降水概率单独一行并加前缀，避免「0% 晴」歧义。
         // 拖动即可横向滚动（无需拖滚动条），隐藏滚动条并支持松手惯性 —— 与旧版交互一致。
         ui.spacing_mut().item_spacing.x = 6.0;
+        // 卡片高度与内容自然高度匹配并留出底部呼吸空间，避免「降水」行被裁切。
+        let card_h = (panel_bottom - ui.cursor().top() - PAD).clamp(60.0, 80.0);
         let drag_scroll = ScrollSource {
             scroll_bar: false,
             drag: DragScroll::Always,
@@ -573,20 +813,21 @@ impl WidgetApp {
             ui.horizontal(|ui| {
                 for (label, code, value, pop) in cards {
                     ui.allocate_ui_with_layout(
-                        Vec2::new(60.0, 72.0),
+                        Vec2::new(64.0, card_h),
                         egui::Layout::top_down(egui::Align::Center),
                         |ui| {
                             let card = Frame::new()
-                                .fill(soft(tokens.text, if tokens.is_dark { 12 } else { 8 }))
+                                .fill(tokens.card)
                                 .inner_margin(Margin::symmetric(4, 4))
-                                .corner_radius(8.0)
-                                .stroke(egui::Stroke::new(1.0, soft(tokens.stroke, 110)));
+                                .corner_radius(10.0);
                             card.show(ui, |ui| {
-                                ui.set_width(50.0);
+                                ui.set_width(54.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(RichText::new(label).size(10.0).color(tokens.text_muted));
-                                    weather_icon(ui, code, 18.0, tokens);
-                                    ui.label(RichText::new(value).size(12.0).strong().color(accent));
+                                    ui.add_space(1.0);
+                                    weather_icon(ui, code, 16.0, tokens);
+                                    ui.add_space(1.0);
+                                    ui.label(RichText::new(value).size(12.5).strong().color(accent));
                                     ui.label(RichText::new(format!("降水{}", pop)).size(9.0).color(tokens.text_muted));
                                 });
                             });
@@ -599,10 +840,12 @@ impl WidgetApp {
 
     fn city_row(&mut self, ui: &mut egui::Ui, tokens: &ThemeTokens) {
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             let settings = self.runtime.settings_snapshot();
+            let chip = soft(tokens.text, if tokens.is_dark { 18 } else { 12 });
             egui::ComboBox::from_id_salt("province")
                 .selected_text(&self.province)
-                .width(88.0)
+                .width(82.0)
                 .show_ui(ui, |ui| {
                     for p in cities::provinces() {
                         if ui.selectable_label(self.province == *p, p).clicked() {
@@ -618,7 +861,7 @@ impl WidgetApp {
             let mut city = settings.city.clone();
             egui::ComboBox::from_id_salt("city")
                 .selected_text(city.clone())
-                .width(92.0)
+                .width(88.0)
                 .show_ui(ui, |ui| {
                     for c in cities::cities_of(&self.province) {
                         if ui.selectable_label(settings.city == *c, c).clicked() {
@@ -628,10 +871,10 @@ impl WidgetApp {
                     }
                 })
                 .response.hand();
-            if ui.button("搜索").clicked() {
+            if ui.add(egui::Button::new("搜索").fill(chip).min_size(Vec2::new(42.0, 20.0))).clicked() {
                 self.expanded_search = !self.expanded_search;
             }
-            if ui.button("刷新").clicked() {
+            if ui.add(egui::Button::new("刷新").fill(chip).min_size(Vec2::new(42.0, 20.0))).clicked() {
                 let c = self.runtime.settings_snapshot().city;
                 self.runtime.refresh_weather(c);
             }
@@ -661,10 +904,13 @@ impl WidgetApp {
 
     fn calendar_panel(&mut self, ui: &mut egui::Ui, tokens: &ThemeTokens) {
         let accent = tokens.accent;
+        // 日期格按钮取消纵向内边距、收小字号，保证 6 行月份 + 底部农历/图例在
+        // 新增顶部日期行后仍完整可见（320×335 固定尺寸不变）。
+        ui.spacing_mut().button_padding = Vec2::new(2.0, 0.0);
         // 与旧版一致的头部：◀ / 年下拉 / 月下拉 / 今 / ▶。
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
-            if ui.add_sized([26.0, 24.0], egui::Button::new("◀")).clicked() {
+            if arrow_button(ui, true, tokens) {
                 self.shift_calendar_month(-1);
             }
             let now_year = chrono::Local::now().year();
@@ -704,7 +950,7 @@ impl WidgetApp {
                 self.calendar_month = now.month();
                 self.selected_iso = None;
             }
-            if ui.add_sized([26.0, 24.0], egui::Button::new("▶")).clicked() {
+            if arrow_button(ui, false, tokens) {
                 self.shift_calendar_month(1);
             }
         });
@@ -716,7 +962,8 @@ impl WidgetApp {
             ["日", "一", "二", "三", "四", "五", "六"]
         };
         // 星期标题与日期格必须共用同一列宽、同一零间距、同一左内边距，否则列会错位。
-        let grid_pad = 8.0;
+        // 外层已统一 PAD，这里不再叠加额外边距。
+        let grid_pad = 0.0;
         let cell_w = ((ui.available_width() - grid_pad * 2.0) / 7.0).max(34.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.horizontal(|ui| {
@@ -724,7 +971,7 @@ impl WidgetApp {
             ui.add_space(grid_pad);
             for w in weekdays {
                 ui.add_sized(
-                    [cell_w, 14.0],
+                    [cell_w, 13.0],
                     egui::Label::new(RichText::new(w).size(10.0).color(tokens.text_muted))
                         .halign(egui::Align::Center),
                 );
@@ -742,7 +989,7 @@ impl WidgetApp {
             });
         }
         // 底部：今天农历 + 节气；图例用彩色圆点标出今天/法定假日/调休上班（与旧版一致）。
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         let (lunar, term) = calendar::today_lunar();
         let lunar_text = if term.is_empty() {
             format!("农历{}", lunar)
@@ -789,19 +1036,17 @@ impl WidgetApp {
         } else {
             format!("{}\n{}{}", cell.day, second, marker)
         };
-        let mut text = RichText::new(text).size(10.5).color(color);
-        if cell.is_today {
-            text = text.color(accent).strong();
-        }
-        // 今日：填充强调色的胶囊底，而不只是描边，缩略图里也能一眼定位（skill: active state parity）。
+        let mut text = RichText::new(text).size(10.0).color(color);
+        // 今日：实心强调色圆角底 + 白字，一眼定位，其余日期完全无框。
         let fill = if cell.is_today {
-            soft(accent, if tokens.is_dark { 74 } else { 52 })
+            text = text.color(Color32::WHITE).strong();
+            accent
         } else {
             Color32::TRANSPARENT
         };
         let resp = ui.add_sized(
-            [cell_w, 26.0],
-            egui::Button::new(text).fill(fill).frame(cell.is_today),
+            [cell_w, 24.0],
+            egui::Button::new(text).fill(fill).corner_radius(7.0),
         );
         if resp.clicked() {
             self.selected_iso = Some(cell.iso.clone());
@@ -843,13 +1088,12 @@ impl WidgetApp {
                 // 避免长标题与时间标签在同一行互相挤压（skill: line-height / contrast）。
                 let card = Frame::new()
                     .fill(if expanded {
-                        soft(accent, if tokens.is_dark { 34 } else { 22 })
+                        soft(accent, if tokens.is_dark { 44 } else { 24 })
                     } else {
-                        soft(tokens.text, if tokens.is_dark { 12 } else { 8 })
+                        tokens.card
                     })
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .corner_radius(8.0)
-                    .stroke(egui::Stroke::new(1.0, soft(tokens.stroke, 110)));
+                    .inner_margin(Margin::symmetric(9, 7))
+                    .corner_radius(10.0);
                 card.show(ui, |ui| {
                     ui.vertical(|ui| {
                         let title = if expanded {
@@ -895,40 +1139,35 @@ impl WidgetApp {
         });
     }
 
-    fn settings_window(&mut self, ctx: &Context, tokens: &ThemeTokens) {
-        let mut open = self.settings_open;
-        let modal_frame = Frame::new()
-            .fill(tokens.window_fill)
-            .inner_margin(Margin::symmetric(12, 10))
-            .corner_radius(14.0)
-            .stroke(egui::Stroke::new(1.0, tokens.stroke));
-        egui::Window::new("设置")
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size([300.0, 296.0])
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .frame(modal_frame)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                // 给底部「完成」按钮预留高度，避免滚动区占满固定窗口把按钮顶出裁剪区。
-                let scroll_h = (ui.available_height() - 34.0).clamp(80.0, 210.0);
+    /// 设置页占满整个窗口：无独立弹层、无右上角 ×，底部为「取消」「完成」。
+    fn settings_fullscreen(&mut self, ui: &mut egui::Ui, tokens: &ThemeTokens) {
+        // 底色由整窗圆角遮罩提供，避免设置页直角填充盖住窗口圆角。
+        let page = Frame::new()
+            .inner_margin(Margin::symmetric(PAD as i8, 6));
+        page.show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("设置").size(14.0).strong());
+                ui.separator();
+                // 滚动区占满中间区域，底部「取消 / 完成」贴底固定。
+                let scroll_h = (ui.available_height() - 36.0).max(60.0);
                 ScrollArea::vertical()
                     .id_salt("settings")
+                    .auto_shrink([false, false])
                     .max_height(scroll_h)
                     .show(ui, |ui| {
                         self.settings_body(ui, tokens);
                     });
                 ui.separator();
-                if ui.button("完成").clicked() {
-                    self.settings_open = false;
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("完成").clicked() {
+                        self.close_settings(false);
+                    }
+                    if ui.button("取消").clicked() {
+                        self.close_settings(true);
+                    }
+                });
             });
-        if !open {
-            self.settings_open = false;
-        }
-        if !self.settings_open {
-            self.time_draft = None;
-        }
+        });
     }
 
     fn settings_body(&mut self, ui: &mut egui::Ui, tokens: &ThemeTokens) {

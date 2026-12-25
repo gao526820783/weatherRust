@@ -32,6 +32,7 @@ fn main() {
             .with_position([40.0, 40.0])
             .with_resizable(false)
             .with_decorations(false)
+            .with_transparent(true)
             .with_visible(false),
         ..Default::default()
     };
