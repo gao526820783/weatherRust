@@ -86,6 +86,22 @@ impl ReminderCycle {
             None => "每天",
         }
     }
+
+    /// 用自然语言说明一条提醒何时触发，供设置页解释「时间 + 重复周期」的组合含义。
+    pub fn describe(cycle: &str, time: &str) -> String {
+        let Some(c) = Self::parse(cycle) else {
+            return format!("每天 {} 推送一次天气通知", time);
+        };
+        match c {
+            Self::Daily => format!("每天 {} 推送一次天气通知", time),
+            Self::Workday => format!("工作日 {} 推送一次天气通知", time),
+            Self::Weekly(w) => {
+                let name = ["一", "二", "三", "四", "五", "六", "日"][(w - 1) as usize];
+                format!("每周{} {} 推送一次天气通知", name, time)
+            }
+            Self::Every(n) => format!("从 {} 起每隔 {} 小时推送一次天气通知", time, n),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

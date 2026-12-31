@@ -1,9 +1,10 @@
-// 纯 Rust 桌面天气日历新闻小组件：egui 绘制 UI，无 WebView / Node / Tauri。
+// 纯 Rust 桌面天气日历新闻小组件：egui 绘制 UI，Win32 分层窗口 + CPU 光栅化，无 WebView / Node / OpenGL。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod calendar;
 mod cities;
 mod config;
+mod host;
 mod news;
 mod reminders;
 mod runtime;
@@ -13,11 +14,13 @@ mod ui;
 mod weather;
 mod window;
 
-use eframe::egui::ViewportBuilder;
+// Windows 默认堆分配器不主动归还空闲页；mimalloc 减少常驻提交。
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use egui::Context;
 use runtime::Runtime;
 use ui::WidgetApp;
-
-const TITLE: &str = "天气 · 日历 · 新闻";
 
 fn main() {
     #[cfg(windows)]
@@ -25,25 +28,8 @@ fn main() {
         return;
     }
 
-    let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
-            .with_title(TITLE)
-            .with_inner_size([320.0, 335.0])
-            .with_position([40.0, 40.0])
-            .with_resizable(false)
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_visible(false),
-        ..Default::default()
-    };
-
-    let _ = eframe::run_native(
-        TITLE,
-        options,
-        Box::new(|cc| {
-            let ctx = cc.egui_ctx.clone();
-            let runtime = Runtime::start(ctx.clone());
-            Ok(Box::new(WidgetApp::new(ctx, runtime)))
-        }),
-    );
+    let ctx = Context::default();
+    let runtime = Runtime::start(ctx.clone());
+    let app = WidgetApp::new(ctx.clone(), runtime);
+    host::run(app, ctx);
 }

@@ -5,7 +5,6 @@ edition = "2021"
 description = "桌面天气日历新闻小组件（纯 Rust / egui，无 WebView / Node）"
 
 [dependencies]
-eframe = "0.38.1"
 egui = "0.38.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -20,13 +19,17 @@ notify-rust = "4"
 auto-launch = "0.6"
 dirs = "6"
 open = "5"
+mimalloc = "3.7.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_System_Threading",
+  "Win32_System_LibraryLoader",
   "Win32_Security",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }
 

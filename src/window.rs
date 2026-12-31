@@ -3,13 +3,15 @@
 #[cfg(windows)]
 mod imp {
     use crate::config::{self, WindowPos};
+    use std::sync::Mutex;
     use windows_sys::Win32::Foundation::{GetLastError, HANDLE, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
     use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GetCursorPos, GetSystemMetrics, GetWindowRect, SetForegroundWindow,
         SetWindowPos, ShowWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
+        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
     };
 
     const TITLE: &str = "天气 · 日历 · 新闻";
@@ -53,6 +55,12 @@ mod imp {
         }
     }
 
+    pub fn hide_main() {
+        if let Some(hwnd) = find_main() {
+            unsafe { ShowWindow(as_hwnd(hwnd), SW_HIDE); }
+        }
+    }
+
     /// 当前鼠标的屏幕坐标（物理像素，与 GetWindowRect 同一坐标系）。
     pub fn cursor_pos() -> Option<(i32, i32)> {
         let mut p = POINT { x: 0, y: 0 };
@@ -89,22 +97,50 @@ mod imp {
         }
     }
 
-    /// Win10 透明窗口的 DWM 合成会在四角留白点，用 SetWindowRgn 裁掉圆角外区域；
-    /// 半径略大于自绘抗锯齿遮罩（14px），不切内部内容，边缘平滑由遮罩提供。
-    pub fn apply_round_corners() {
-        let Some(hwnd) = find_main() else { return };
+    /// 上次应用裁剪时的窗口尺寸与 DPI：只用于决定是否需要触发重绘。
+    static LAST_REGION: Mutex<Option<(i32, i32, u32)>> = Mutex::new(None);
+
+    /// Win10/11 透明窗口的 DWM 合成会在四角留白边，用 SetWindowRgn 裁掉圆角外区域；
+    /// 半径略大于自绘抗锯齿遮罩（14px × DPI），不切内部内容，边缘平滑由遮罩提供。
+    /// winit/eframe 在显示、激活、DPI 变化等时机都会以 SWP_FRAMECHANGED 覆盖裁剪，
+    /// 因此必须每帧重设；尺寸/DPI 未变时 bRedraw=0，不触发额外重绘、不会闪烁。
+    fn set_round_region(hwnd: usize) {
+        let hwnd = as_hwnd(hwnd);
         let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         unsafe {
-            if GetWindowRect(as_hwnd(hwnd), &mut rect) == 0 {
+            if GetWindowRect(hwnd, &mut rect) == 0 {
                 return;
             }
             let w = rect.right - rect.left;
             let h = rect.bottom - rect.top;
-            // 内缩 1px 裁掉 Win10 DWM 透明窗口顶部残留的 1px 浅色边线。
-            let rgn = CreateRoundRectRgn(1, 1, w, h, 30, 30);
-            if !rgn.is_null() && SetWindowRgn(as_hwnd(hwnd), rgn, 1) == 0 {
-                DeleteObject(rgn);
+            if w <= 0 || h <= 0 {
+                return;
             }
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let key = (w, h, dpi);
+            let redraw = {
+                let mut last = LAST_REGION.lock().unwrap();
+                let changed = *last != Some(key);
+                *last = Some(key);
+                changed
+            };
+            let scale: f32 = dpi as f32 / 96.0;
+            // 内缩至少 1px（按 DPI 缩放）裁掉 Win10 DWM 透明窗口顶部残留的浅色边线；
+            // 椭圆宽高 30 × scale 对应半径 15 × scale，始终略大于自绘遮罩 14 × scale。
+            let inset = scale.round().max(1.0) as i32;
+            let ellipse = (30.0 * scale).round() as i32;
+            let rgn = CreateRoundRectRgn(inset, inset, w, h, ellipse, ellipse);
+            if !rgn.is_null() && SetWindowRgn(hwnd, rgn, i32::from(redraw)) == 0 {
+                DeleteObject(rgn);
+                LAST_REGION.lock().unwrap().take();
+            }
+        }
+    }
+
+    /// 每帧调用：保证圆角裁剪不被 winit/eframe 的 SWP_FRAMECHANGED 擦掉。
+    pub fn sync_round_corners() {
+        if let Some(hwnd) = find_main() {
+            set_round_region(hwnd);
         }
     }
 
@@ -125,14 +161,16 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{acquire_single_instance, apply_round_corners, cursor_pos, move_to, save_current_position, show_main, window_pos};
+pub use imp::{acquire_single_instance, cursor_pos, hide_main, move_to, save_current_position, show_main, sync_round_corners, window_pos};
 
 #[cfg(not(windows))]
 pub fn acquire_single_instance() -> bool { true }
 #[cfg(not(windows))]
-pub fn apply_round_corners() {}
+pub fn sync_round_corners() {}
 #[cfg(not(windows))]
 pub fn show_main() {}
+#[cfg(not(windows))]
+pub fn hide_main() {}
 #[cfg(not(windows))]
 pub fn cursor_pos() -> Option<(i32, i32)> { None }
 #[cfg(not(windows))]

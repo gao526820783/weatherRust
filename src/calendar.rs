@@ -170,6 +170,44 @@ pub fn month_cells(year: i32, month: u32) -> Vec<DayCell> {
     cells
 }
 
+/// 指定日期的农历 / 节气 / 节日 / 假日状态，供日历底部描述使用。
+#[derive(Debug, Clone)]
+pub struct DayInfo {
+    pub month: u32,
+    pub day: u32,
+    pub lunar: String,
+    pub term: String,
+    pub festival: Option<String>,
+    pub is_holiday: bool,
+    pub is_makeup_workday: bool,
+    pub is_today: bool,
+    pub weekday_cn: &'static str,
+}
+
+pub fn day_info(y: i32, m: u32, d: u32) -> DayInfo {
+    let (_, festival, _) = lunar_info(y, m, d);
+    let (is_holiday, is_makeup_workday) = holiday_status(y, m, d);
+    let today = chrono::Local::now().date_naive();
+    let so = solar::from_ymd(y as i64, m as i64, d as i64);
+    let lu = so.get_lunar();
+    let day_cn = lu.get_day_in_chinese();
+    let lunar = format!("{}月{}", lu.get_month_in_chinese(), day_cn);
+    let term = lu.get_jie_qi();
+    let weekday_cn = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+        [weekday_sunday_index(y, m, d) as usize];
+    DayInfo {
+        month: m,
+        day: d,
+        lunar,
+        term,
+        festival,
+        is_holiday,
+        is_makeup_workday,
+        is_today: today.year() == y && today.month() == m && today.day() == d,
+        weekday_cn,
+    }
+}
+
 /// 今天的农历文本（如「冬月十四」）与节气（如「冬至」），供日历底部说明使用。
 pub fn today_lunar() -> (String, String) {
     let now = chrono::Local::now().date_naive();

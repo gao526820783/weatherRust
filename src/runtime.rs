@@ -150,11 +150,12 @@ impl Runtime {
     }
 
     pub fn show_window(&self) {
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        crate::window::show_main();
+        self.ctx.request_repaint();
     }
 
     pub fn hide_window(&self) {
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        crate::window::hide_main();
     }
 
     pub fn save_settings(&self) {

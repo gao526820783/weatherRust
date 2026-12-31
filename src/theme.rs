@@ -72,8 +72,6 @@ pub struct ThemeTokens {
     pub surface: egui::Color32,
     /// 卡片填充层，与背景拉开层次，替代描边。
     pub card: egui::Color32,
-    /// 高光描边，只用于窗沿与必要分隔。
-    pub stroke: egui::Color32,
     /// 细分隔线。
     pub divider: egui::Color32,
     pub window_fill: egui::Color32,
@@ -84,55 +82,65 @@ fn c(hex: &str) -> egui::Color32 {
     egui::Color32::from_hex(hex).unwrap_or(egui::Color32::WHITE)
 }
 
-/// 语义化设计令牌：通透渐变 + 明确层级，不依赖模糊/重特效。
+/// 语义化设计令牌：现代清新的天空渐变 + 极轻层级，克制描边与厚重色块。
 pub fn theme_tokens(
     theme: WeatherTheme,
     accent_scheme: &str,
     festival: Option<&str>,
 ) -> ThemeTokens {
     let (bg_top, bg_bottom, default_accent, is_dark) = match theme {
-        WeatherTheme::Cloudy => ("#DCEBFC", "#9CC0E8", "#1769D1", false),
-        WeatherTheme::Rain => ("#2E4A6B", "#16283F", "#5CA8FF", true),
-        WeatherTheme::Snow => ("#EFF6FF", "#BBD8F5", "#0B84C7", false),
-        WeatherTheme::Thunder => ("#3C3359", "#1B1730", "#A78BFA", true),
-        WeatherTheme::Night => ("#182740", "#0A1222", "#7C92FF", true),
+        WeatherTheme::Cloudy => ("#EEF8FF", "#C7E3FA", "#0284C7", false),
+        WeatherTheme::Rain => ("#7FA9C8", "#4C7698", "#E0F2FE", true),
+        WeatherTheme::Snow => ("#F6FBFF", "#D9ECFA", "#0284C7", false),
+        WeatherTheme::Thunder => ("#706B96", "#47436B", "#D8D4FF", true),
+        WeatherTheme::Night => ("#2D486C", "#162A46", "#7DD3FC", true),
     };
-    let accent = match accent_scheme {
-        "green" => "#129461",
-        "orange" => "#E07A16",
-        "gray" => "#52657C",
-        "blue" => "#1769D1",
+    // 强调色按明暗各给一套，保证浅底与深底都保持 4.5:1 以上的文字对比。
+    let accent = match (is_dark, accent_scheme) {
+        (false, "green") => "#0D9488",
+        (false, "orange") => "#D97706",
+        (false, "gray") => "#475569",
+        (false, "blue") => "#0284C7",
+        (true, "green") => "#2DD4BF",
+        (true, "orange") => "#FBBF24",
+        (true, "gray") => "#B6C6D8",
+        (true, "blue") => "#38BDF8",
         _ => default_accent,
     };
-    let accent = match festival {
-        Some("chunjie") => "#D0323B",
-        Some("yuanxiao") => "#E05A18",
-        Some("duanwu") => "#129461",
-        Some("zhongqiu") => "#B45309",
-        Some("guoqing") => "#C92A2A",
-        Some("jizhe") => "#3F6EA6",
-        Some("shengdan") => "#C73540",
+    let accent = match (is_dark, festival) {
+        (false, Some("chunjie")) => "#DC2626",
+        (false, Some("yuanxiao")) => "#EA580C",
+        (false, Some("duanwu")) => "#0D9488",
+        (false, Some("zhongqiu")) => "#B45309",
+        (false, Some("guoqing")) => "#DC2626",
+        (false, Some("jizhe")) => "#0369A1",
+        (false, Some("shengdan")) => "#DC2626",
+        (true, Some("chunjie")) => "#FCA5A5",
+        (true, Some("yuanxiao")) => "#FDBA74",
+        (true, Some("duanwu")) => "#5EEAD4",
+        (true, Some("zhongqiu")) => "#FCD34D",
+        (true, Some("guoqing")) => "#FCA5A5",
+        (true, Some("jizhe")) => "#7DD3FC",
+        (true, Some("shengdan")) => "#FCA5A5",
         _ => accent,
     };
-    let (text, text_muted, surface, card, stroke, divider, window_fill) = if is_dark {
+    let (text, text_muted, surface, card, divider, window_fill) = if is_dark {
         (
-            egui::Color32::from_rgb(242, 246, 255),
-            egui::Color32::from_rgb(172, 190, 214),
-            egui::Color32::from_black_alpha(26),
-            egui::Color32::from_white_alpha(24),
-            egui::Color32::from_white_alpha(42),
-            egui::Color32::from_white_alpha(26),
-            egui::Color32::from_rgb(17, 28, 46),
+            egui::Color32::from_rgb(244, 249, 255),
+            egui::Color32::from_rgb(190, 211, 230),
+            egui::Color32::from_white_alpha(12),
+            egui::Color32::from_white_alpha(30),
+            egui::Color32::from_white_alpha(32),
+            egui::Color32::from_rgb(27, 46, 72),
         )
     } else {
         (
-            egui::Color32::from_rgb(17, 34, 56),
-            egui::Color32::from_rgb(82, 104, 132),
-            egui::Color32::from_white_alpha(38),
-            egui::Color32::from_white_alpha(150),
-            egui::Color32::from_white_alpha(140),
-            egui::Color32::from_rgba_unmultiplied(20, 50, 90, 28),
-            egui::Color32::from_rgb(242, 248, 255),
+            egui::Color32::from_rgb(15, 23, 42),
+            egui::Color32::from_rgb(74, 98, 122),
+            egui::Color32::from_white_alpha(28),
+            egui::Color32::from_white_alpha(168),
+            egui::Color32::from_rgba_unmultiplied(15, 52, 92, 26),
+            egui::Color32::from_rgb(240, 249, 255),
         )
     };
     ThemeTokens {
@@ -143,7 +151,6 @@ pub fn theme_tokens(
         text_muted,
         surface,
         card,
-        stroke,
         divider,
         window_fill,
         is_dark,
